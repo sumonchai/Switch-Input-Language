@@ -70,9 +70,9 @@ The installer reads from `out/` and compiles to `dist/`. Both `out/` and `dist/`
 
 ### Language switching
 
-- Uses `HKL_NEXT` (value 1) to cycle through installed keyboard layouts
-- Attaches thread input to foreground window's thread before switching
-- Falls back to direct `ActivateKeyboardLayout` for desktop/taskbar (no foreground window)
+- Injects `Win+Space` via `SendInput` — exactly what pressing the keys does; **no cross-thread calls at all**
+- Old approach (`AttachThreadInput` + `ActivateKeyboardLayout` into the foreground window's thread) permanently froze self-rendering windows (PdfCraft 0.18.1, Rust egui/wgpu) — confirmed via Event Log (AppHangB1 / AppHangTransient only while this app ran; typing worked fine with the app closed)
+- RDP/remote windows: short press injects scancode-based Win+Space; long press injects a real CapsLock toggle
 
 ### RDP/Remote Desktop passthrough
 

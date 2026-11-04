@@ -14,16 +14,11 @@ namespace SwitchInputLanguage
         private const uint VK_LWIN        = 0x5B;
         private const uint VK_SPACE       = 0x20;
 
-        // ── Language ──────────────────────────────────────────────────────────
-        private const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
-        private const uint KLF_ACTIVATE              = 0x00000001;
-
         // ── SendInput ─────────────────────────────────────────────────────────
         private const uint     INPUT_KEYBOARD  = 1;
         private const uint     KEYEVENTF_KEYUP = 0x0002;
         private const uint     KEYEVENTF_SCANCODE = 0x0008;
         private const uint     KEYEVENTF_EXTENDEDKEY = 0x0001;
-        private const uint     SPI_SETDEFAULTINPUTLANG = 0x005A;
         private static readonly UIntPtr OwnMark = (UIntPtr)0xCAFEF00D; // marker injection ของเรา
 
         // ── P/Invoke ──────────────────────────────────────────────────────────
@@ -34,14 +29,11 @@ namespace SwitchInputLanguage
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern uint   GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-        [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint tid);
-        [DllImport("user32.dll")] static extern int    GetKeyboardLayoutList(int n, IntPtr[] list);
-        [DllImport("user32.dll")] static extern IntPtr ActivateKeyboardLayout(IntPtr hkl, uint flags);
-        [DllImport("user32.dll")] static extern bool   AttachThreadInput(uint from, uint to, bool attach);
-        [DllImport("user32.dll")] static extern bool   PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-        [DllImport("kernel32.dll")] static extern uint  GetCurrentThreadId();
+        // หมายเหตุ: เคยใช้ GetKeyboardLayout / AttachThreadInput / ActivateKeyboardLayout /
+        // PostMessage / GetCurrentThreadId ในกลไกสลับภาษาแบบเดิม — ลบออกแล้ว เพราะการแนบ
+        // input thread เข้าสู่หน้าต่าง foreground (egui/wgpu) ทำให้หน้าต่างนั้นค้างถาวร
+        // — ดู switch ใน SwitchLanguage()
         [DllImport("user32.dll")] static extern uint   SendInput(uint n, INPUT[] inputs, int size);
-        [DllImport("user32.dll")] static extern bool   SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
 
         // ── Structs ───────────────────────────────────────────────────────────
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -76,6 +68,7 @@ namespace SwitchInputLanguage
 
         private DateTime _lastRemoteCheck;
         private bool     _lastRemoteResult;
+        private readonly object _remoteLock = new object(); // กัน race ตอนเรียกจาก thread pool
 
         public KeyboardHook()
         {
@@ -108,7 +101,8 @@ namespace SwitchInputLanguage
                     if (Paused)
                         return (IntPtr)1;
 
-                    bool remote = IsForegroundRemoteDesktop();
+                    // หมายเหตุ: IsForegroundRemoteDesktop() ย้ายไปเรียกในงานของ key-up แล้ว
+                    // — ห้ามเรียกใน callback เพราะแตะ Process API ซึ่งอาจค้าง thread ของ hook
 
                     if (wParam == (IntPtr)WM_KEYDOWN)
                     {
@@ -122,12 +116,32 @@ namespace SwitchInputLanguage
                         double held = (DateTime.Now - _downTime).TotalMilliseconds;
                         bool shortPress = held < Settings.HoldMs;
 
-                        if (remote)
-                            SendToRemote(shortPress);
-                        else if (shortPress)
-                            SwitchLanguage();
-                        else
-                            ToggleCapsLock();
+                        // ── LL hook ต้องคืนทันที ห้ามแตะ thread อื่นใน callback ───────────
+                        // AttachThreadInput / Process.GetProcessById / ActivateKeyboardLayout
+                        // เป็นงานที่เรียกเข้าสู่ thread ของหน้าต่าง foreground — ถ้าหน้าต่างนั้น
+                        // (เช่น แอปที่ใช้ render loop เองแบบ egui/wgpu อย่าง PdfCraft) ตอบสนอง
+                        // ผิดปกติ ทั้ง callback จะค้างและทำให้หน้าต่างนั้นค้างตาม (เจอจริง:
+                        // กดสลับภาษาใน PdfCraft แล้วหน้าต่างหยุดตอบสนอง)
+                        // วิธีแก้: คืนทันที + ทำงานจริงใน thread pool หลัง hook คืนแล้ว
+                        System.Threading.Tasks.Task.Run(() =>
+                        {
+                            try
+                            {
+                                // ให้ hook คืนและ key-up ของ CapsLock ถูกประมวลผลก่อนแตะ thread อื่น
+                                System.Threading.Thread.Sleep(20);
+                                bool remote = IsForegroundRemoteDesktop();
+                                if (remote)
+                                    SendToRemote(shortPress);
+                                else if (shortPress)
+                                    SwitchLanguage();
+                                else
+                                    ToggleCapsLock();
+                            }
+                            catch (Exception ex)
+                            {
+                                Program.Log("SWITCH-ERR: " + ex);
+                            }
+                        });
 
                         return (IntPtr)1;
                     }
@@ -137,23 +151,23 @@ namespace SwitchInputLanguage
         }
 
         // ── เปลี่ยนภาษา ──────────────────────────────────────────────────────
+        // กลไก: inject "Win+Space" — ทางเดียวกับที่ผู้ใช้กดเอง ทุกหน้าต่างตอบสนองเหมือนปกติ
+        // เดิมใช้ AttachThreadInput + ActivateKeyboardLayout เข้าสู่ thread ของหน้าต่าง
+        // foreground → หน้าต่างที่มี render loop ของตัวเอง (PdfCraft = Rust egui/wgpu)
+        // ค้างถาวร (ยืนยันจาก Windows Event Log: pdfcraft.exe 0.18.1.0 — AppHangB1
+        // และ AppHangTransient เกิดเฉพาะตอนแอปนี้รัน; ตอนปิดแอปแล้วพิมพ์ได้ปกติ)
+        // Win+Space ไม่แตะ thread ของแอปอื่นเลย จึงไม่มีทางล็อกหน้าต่างของใคร
+        // หมายเหตุ: ไม่ต้อง delay/sleep — ส่ง 4 events ในครั้งเดียว Windows ประมวลผลเรียงกันถูกเอง
         private static void SwitchLanguage()
         {
-            const uint HKL_NEXT = 1;
-            IntPtr hWnd     = GetForegroundWindow();
-            uint   fgThread = GetWindowThreadProcessId(hWnd, out _);
-            uint   myThread = GetCurrentThreadId();
-
-            if (hWnd != IntPtr.Zero && fgThread != 0 && fgThread != myThread)
+            var inputs = new[]
             {
-                AttachThreadInput(myThread, fgThread, true);
-                ActivateKeyboardLayout((IntPtr)HKL_NEXT, KLF_ACTIVATE);
-                AttachThreadInput(myThread, fgThread, false);
-                PostMessage(hWnd, WM_INPUTLANGCHANGEREQUEST, (IntPtr)HKL_NEXT, IntPtr.Zero);
-            }
-
-            // desktop / taskbar / no window
-            ActivateKeyboardLayout((IntPtr)HKL_NEXT, KLF_ACTIVATE);
+                MakeKey(VK_LWIN, 0),
+                MakeKey(VK_SPACE, 0),
+                MakeKey(VK_SPACE, KEYEVENTF_KEYUP),
+                MakeKey(VK_LWIN, KEYEVENTF_KEYUP),
+            };
+            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
         // ── Toggle Caps Lock ──────────────────────────────────────────────────
@@ -202,24 +216,28 @@ namespace SwitchInputLanguage
 
         private bool IsForegroundRemoteDesktop()
         {
-            if ((DateTime.Now - _lastRemoteCheck).TotalMilliseconds < 500)
-                return _lastRemoteResult;
-
-            _lastRemoteCheck = DateTime.Now;
-            try
+            // ถูกเรียกจาก thread pool ได้ (หลังย้ายออกจาก LL hook callback) → กัน race ของ cache
+            lock (_remoteLock)
             {
-                IntPtr hWnd = GetForegroundWindow();
-                if (hWnd == IntPtr.Zero) { _lastRemoteResult = false; return false; }
-                GetWindowThreadProcessId(hWnd, out uint pid);
-                using var p = Process.GetProcessById((int)pid);
-                string name = p.ProcessName.ToLowerInvariant();
-                _lastRemoteResult = name == "mstsc" || name == "msrdc" || name == "teamviewer"
-                    || name == "anydesk" || name == "vncviewer" || name == "winvnc"
-                    || name == "rustdesk" || name == "parsec" || name == "splashtop"
-                    || name == "tvnserver" || name == "nxplayer";
-                return _lastRemoteResult;
+                if ((DateTime.Now - _lastRemoteCheck).TotalMilliseconds < 500)
+                    return _lastRemoteResult;
+
+                _lastRemoteCheck = DateTime.Now;
+                try
+                {
+                    IntPtr hWnd = GetForegroundWindow();
+                    if (hWnd == IntPtr.Zero) { _lastRemoteResult = false; return false; }
+                    GetWindowThreadProcessId(hWnd, out uint pid);
+                    using var p = Process.GetProcessById((int)pid);
+                    string name = p.ProcessName.ToLowerInvariant();
+                    _lastRemoteResult = name == "mstsc" || name == "msrdc" || name == "teamviewer"
+                        || name == "anydesk" || name == "vncviewer" || name == "winvnc"
+                        || name == "rustdesk" || name == "parsec" || name == "splashtop"
+                        || name == "tvnserver" || name == "nxplayer";
+                    return _lastRemoteResult;
+                }
+                catch { _lastRemoteResult = false; return false; }
             }
-            catch { _lastRemoteResult = false; return false; }
         }
 
         private static INPUT MakeKey(uint vk, uint flags) => new INPUT
